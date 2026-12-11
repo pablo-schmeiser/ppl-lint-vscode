@@ -17,3 +17,4 @@ export * from './queryHover';
 export * from './rules/registry';
 export * from './rules/rule';
 export * from './schemaTypeChecker';
+export * from './suppression';

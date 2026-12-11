@@ -385,4 +385,122 @@ describe('PPL CLI', () => {
       expect(JSON.parse(offlineResult.stdout)).toEqual([]);
     });
   });
+
+  it('formats output in SARIF v2.1.0, GitHub Actions annotations, and JUnit XML and writes --output-file', async () => {
+    await withTempDirectory(async (directory) => {
+      const sarifOutPath = path.join(directory, 'reports', 'ppl.sarif');
+      const sarifResult = await invoke([
+        '--format', 'sarif',
+        '--output-file', sarifOutPath,
+        '--query', 'source=logs | stat count()',
+      ]);
+
+      expect(sarifResult.exitCode).toBe(1);
+      const sarif = JSON.parse(sarifResult.stdout) as Record<string, any>;
+      expect(sarif.version).toBe('2.1.0');
+      expect(sarif.runs[0].tool.driver.name).toBe('ppl-lint');
+      expect(sarif.runs[0].results[0]).toMatchObject({
+        ruleId: 'PPL003',
+        level: 'error',
+      });
+      expect(await readFile(sarifOutPath, 'utf8')).toBe(sarifResult.stdout);
+
+      const githubResult = await invoke([
+        '--format', 'github',
+        '--query', 'source=logs | stat count()',
+      ]);
+      expect(githubResult.exitCode).toBe(1);
+      expect(githubResult.stdout).toContain('::error file=<query 1>,line=1,col=15,endLine=1,endColumn=19,title=PPL003::');
+
+      const junitResult = await invoke([
+        '--format', 'junit',
+        '--query', 'source=logs | stat count()',
+      ]);
+      expect(junitResult.exitCode).toBe(1);
+      expect(junitResult.stdout).toContain('<?xml version="1.0" encoding="UTF-8"?>');
+      expect(junitResult.stdout).toContain('<failure type="PPL003"');
+    });
+  });
+
+  it('applies --fix and --fix-dry-run to standalone and embedded queries', async () => {
+    await withTempDirectory(async (directory) => {
+      const pplFile = path.join(directory, 'query.ppl');
+      const jsonFile = path.join(directory, 'dashboard.json');
+      await writeFile(pplFile, 'source=logs | stat count()\n', 'utf8');
+      await writeFile(jsonFile, '{"query":"source=logs\\n| stat count()"}\n', 'utf8');
+
+      const dryRunResult = await invoke(['--fix-dry-run', '--format', 'json', directory]);
+      expect(dryRunResult.exitCode).toBe(1);
+      expect(await readFile(pplFile, 'utf8')).toBe('source=logs | stat count()\n');
+
+      const fixResult = await invoke(['--fix', directory]);
+      expect(fixResult.exitCode).toBe(0);
+      expect(await readFile(pplFile, 'utf8')).toBe('source=logs | stats count()\n');
+      expect(await readFile(jsonFile, 'utf8')).toBe('{"query":"source=logs\\n| stats count()"}\n');
+    });
+  });
+
+  it('supports --update-baseline and --baseline filtering, plus host YAML # ppl-lint-disable-next-line', async () => {
+    await withTempDirectory(async (directory) => {
+      const yamlFile = path.join(directory, 'alerts.yaml');
+      const baselineFile = path.join(directory, '.ppl-lint-baseline.json');
+      await writeFile(
+        yamlFile,
+        [
+          'detectors:',
+          '  suppressed:',
+          '    # ppl-lint-disable-next-line PPL003',
+          '    query: "source=logs | custom_suppressed"',
+          '  baselined:',
+          '    query: "source=logs | custom_legacy"',
+        ].join('\n'),
+        'utf8'
+      );
+
+      const updateResult = await invoke(['--baseline', baselineFile, '--update-baseline', yamlFile]);
+      expect(updateResult.exitCode).toBe(0);
+
+      const cleanWithBaseline = await invoke(['--baseline', baselineFile, '--format', 'json', yamlFile]);
+      expect(cleanWithBaseline.exitCode).toBe(0);
+      expect(JSON.parse(cleanWithBaseline.stdout)).toEqual([]);
+
+      // Adding a new error not in the baseline fails the build
+      await writeFile(
+        yamlFile,
+        [
+          'detectors:',
+          '  suppressed:',
+          '    # ppl-lint-disable-next-line PPL003',
+          '    query: "source=logs | custom_suppressed"',
+          '  baselined:',
+          '    query: "source=logs | custom_legacy"',
+          '  regression:',
+          '    query: "source=logs | brand_new_error"',
+        ].join('\n'),
+        'utf8'
+      );
+      const regressionResult = await invoke(['--baseline', baselineFile, '--format', 'json', yamlFile]);
+      expect(regressionResult.exitCode).toBe(1);
+      const regressionDiags = JSON.parse(regressionResult.stdout) as Array<Record<string, unknown>>;
+      expect(regressionDiags).toHaveLength(1);
+      expect(regressionDiags[0]).toMatchObject({ keyPath: 'detectors.regression.query', code: 'PPL003' });
+    });
+  });
+
+  it('enforces --max-warnings, --fail-on, and --quiet policies', async () => {
+    const warningQuery = 'source=logs | stats count() by host | where count > 1';
+
+    const defaultRun = await invoke(['--query', warningQuery]);
+    expect(defaultRun.exitCode).toBe(0);
+
+    const failOnWarning = await invoke(['--fail-on', 'warning', '--query', warningQuery]);
+    expect(failOnWarning.exitCode).toBe(1);
+
+    const maxZeroWarnings = await invoke(['--max-warnings', '0', '--query', warningQuery]);
+    expect(maxZeroWarnings.exitCode).toBe(1);
+
+    const quietRun = await invoke(['--quiet', '--format', 'json', '--query', warningQuery]);
+    expect(quietRun.exitCode).toBe(0);
+    expect(JSON.parse(quietRun.stdout)).toEqual([]);
+  });
 });

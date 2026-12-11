@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { PplLinter } from '../core/linter';
+import { isHostDiagnosticSuppressed, SuppressionMatcher } from '../core/suppression';
 import { CoreDiagnostic, PplLinterConfig } from '../types';
 import { getPplConfig } from './config';
 import { IndexTemplateCatalog } from './indexTemplateCatalog';
@@ -73,13 +74,33 @@ export class PplDiagnosticManager implements vscode.Disposable {
     }
 
     const vsDiagnostics: vscode.Diagnostic[] = [];
+    const hostSuppression = /ppl-lint-(?:disable|enable)/i.test(documentText)
+      ? new SuppressionMatcher(documentText)
+      : undefined;
     for (const query of embedded!.queries) {
       const coreDiagnostics = this.linter.lint(query.rawText, templates, schemaEnabled);
       for (const coreDiag of coreDiagnostics) {
         const hostRange = query.sourceMap.translate(coreDiag.span);
         if (!hostRange) continue;
+        if (isHostDiagnosticSuppressed(hostSuppression, query.sourceMap, coreDiag, hostRange.start.line)) {
+          continue;
+        }
+        const adjustedDiag =
+          coreDiag.data?.suggestion && query.sourceMap.formatReplacement
+            ? {
+                ...coreDiag,
+                data: {
+                  ...coreDiag.data,
+                  suggestion:
+                    query.sourceMap.formatReplacement(
+                      coreDiag.data.replaceSpan ?? coreDiag.span,
+                      coreDiag.data.suggestion
+                    ) ?? coreDiag.data.suggestion,
+                },
+              }
+            : coreDiag;
         vsDiagnostics.push(this.createVsCodeDiagnostic(
-          hostRange.start.line, hostRange.start.col, hostRange.end.line, hostRange.end.col, coreDiag
+          hostRange.start.line, hostRange.start.col, hostRange.end.line, hostRange.end.col, adjustedDiag
         ));
       }
     }

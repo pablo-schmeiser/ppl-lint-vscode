@@ -240,3 +240,42 @@ describe('OpenSearch version selection', () => {
     expect(unaffected.diagnostics).toHaveLength(0);
   });
 });
+
+describe('Inline Suppression Directives', () => {
+  const linter = new PplLinter();
+
+  it('supports ppl-lint-disable-next-line, ppl-lint-disable-line, and block disable/enable', () => {
+    const query = [
+      'source=logs',
+      '// ppl-lint-disable-next-line PPL003 -- custom experimental stage',
+      '| custom_stage_one',
+      '| custom_stage_two // ppl-lint-disable-line PPL003',
+      '/* ppl-lint-disable PPL003, PPL006 */',
+      '| stats count() by host',
+      '| where count > 10',
+      '| custom_stage_three',
+      '/* ppl-lint-enable PPL003 */',
+      '| custom_stage_four',
+    ].join('\n');
+
+    const diagnostics = linter.lint(query);
+    expect(diagnostics.map((d) => ({ code: d.code, line: d.span.start.line }))).toEqual([
+      { code: 'PPL003', line: 9 },
+    ]);
+  });
+
+  it('supports # ppl-lint-disable-next-line comments and does not match directive text inside string literals', () => {
+    const query = [
+      'source=logs',
+      '| where message != "// ppl-lint-disable-next-line PPL003"',
+      '# ppl-lint-disable-next-line PPL003',
+      '| custom_stage_ok',
+      '| custom_stage_flagged',
+    ].join('\n');
+
+    const diagnostics = linter.lint(query);
+    expect(diagnostics.map((d) => ({ code: d.code, line: d.span.start.line }))).toEqual([
+      { code: 'PPL003', line: 4 },
+    ]);
+  });
+});

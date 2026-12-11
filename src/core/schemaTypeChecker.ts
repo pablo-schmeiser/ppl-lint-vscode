@@ -31,6 +31,7 @@ import {
 import { IndexTemplate, isSourceIncluded, KnownField, resolveSource } from './indexTemplates';
 import { parsePpl } from './parser/parser';
 import { normalizeOpenSearchTypes, normalizePplTypeName, PplType } from './pplTypes';
+import { findClosestMatch } from './rules/rule';
 
 type ExpressionType = PplType | 'null' | 'unknown' | 'interval';
 
@@ -70,6 +71,7 @@ function fieldReferenceDiagnostics(identifier: IdentifierNode, fields: Map<strin
   const field = fields.get(identifier.name);
   const types = field ? mappedTypes(field) : [];
   if (!field || types.length === 0) {
+    const suggestion = !field ? findClosestMatch(identifier.name, [...fields.keys()], 2) : undefined;
     return {
       diagnostics: [{
         code: 'PPL012',
@@ -78,6 +80,7 @@ function fieldReferenceDiagnostics(identifier: IdentifierNode, fields: Map<strin
           : `Field '${identifier.name}' is not declared in the configured index templates.`,
         severity: 'error',
         span: identifier.span,
+        ...(suggestion ? { data: { suggestion, replaceSpan: identifier.span } } : {}),
       }],
       type: 'unknown',
     };
@@ -111,6 +114,7 @@ function inferField(identifier: IdentifierNode, fields: Map<string, KnownField>,
   const field = fields.get(identifier.name);
   const types = field ? mappedTypes(field) : [];
   if (!field || types.length === 0) {
+    const suggestion = !field ? findClosestMatch(identifier.name, [...fields.keys()], 2) : undefined;
     diagnostics.push({
       code: 'PPL012',
       message: field
@@ -118,6 +122,7 @@ function inferField(identifier: IdentifierNode, fields: Map<string, KnownField>,
         : `Field '${identifier.name}' is not declared in the configured index templates.`,
       severity: 'error',
       span: identifier.span,
+      ...(suggestion ? { data: { suggestion, replaceSpan: identifier.span } } : {}),
     });
     return { type: 'unknown', isConstant: false };
   }

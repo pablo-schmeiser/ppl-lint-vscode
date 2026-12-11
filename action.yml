@@ -1,0 +1,63 @@
+name: 'OpenSearch PPL Linter'
+description: 'Lint standalone and embedded OpenSearch PPL queries with GitHub annotations and SARIF reporting'
+inputs:
+  paths:
+    description: 'Space-separated files or directories to lint'
+    required: false
+    default: '.'
+  config:
+    description: 'Path to .ppl-lint.jsonc configuration file'
+    required: false
+    default: ''
+  format:
+    description: 'Output format (text, json, sarif, github, junit)'
+    required: false
+    default: 'github'
+  output-file:
+    description: 'Optional path to write formatted report (for example results.sarif)'
+    required: false
+    default: ''
+  baseline:
+    description: 'Optional path to .ppl-lint-baseline.json'
+    required: false
+    default: ''
+  changed-only:
+    description: 'Lint only files changed relative to a git ref (for example origin/main)'
+    required: false
+    default: ''
+  fail-on:
+    description: 'Fail threshold (error, warning, or info)'
+    required: false
+    default: 'error'
+  max-warnings:
+    description: 'Maximum allowed warnings before failing'
+    required: false
+    default: ''
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+    - name: Run ppl-lint
+      shell: bash
+      run: |
+        ARGS=("--format" "${{ inputs.format }}" "--fail-on" "${{ inputs.fail-on }}")
+        if [ -n "${{ inputs.config }}" ]; then
+          ARGS+=("--config" "${{ inputs.config }}")
+        fi
+        if [ -n "${{ inputs.output-file }}" ]; then
+          ARGS+=("--output-file" "${{ inputs.output-file }}")
+        fi
+        if [ -n "${{ inputs.baseline }}" ]; then
+          ARGS+=("--baseline" "${{ inputs.baseline }}")
+        fi
+        if [ -n "${{ inputs.changed-only }}" ]; then
+          ARGS+=("--changed-only=${{ inputs.changed-only }}")
+        fi
+        if [ -n "${{ inputs.max-warnings }}" ]; then
+          ARGS+=("--max-warnings" "${{ inputs.max-warnings }}")
+        fi
+        read -r -a TARGET_PATHS <<< "${{ inputs.paths }}"
+        node "${{ github.action_path }}/dist/cli.js" "${ARGS[@]}" "${TARGET_PATHS[@]}"

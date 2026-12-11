@@ -50,6 +50,19 @@ export class PplCodeActionProvider implements vscode.CodeActionProvider {
         action.edit.replace(document.uri, diagnostic.range, data.suggestion);
         actions.push(action);
       }
+
+      // PPL012: Undeclared field
+      if (code === 'PPL012' && data?.suggestion) {
+        const action = new vscode.CodeAction(
+          `Change to field '${data.suggestion}'`,
+          vscode.CodeActionKind.QuickFix
+        );
+        action.diagnostics = [diagnostic];
+        action.isPreferred = true;
+        action.edit = new vscode.WorkspaceEdit();
+        action.edit.replace(document.uri, diagnostic.range, data.suggestion);
+        actions.push(action);
+      }
     }
 
     return actions;

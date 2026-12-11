@@ -266,18 +266,26 @@ export function flattenMappingProperties(
   }
 }
 
-export function parseIndexTemplateDocuments(documents: readonly unknown[], source: string): IndexTemplate[] {
+export function parseIndexTemplateDocuments(
+  documents: readonly unknown[],
+  source: string = '<memory>'
+): IndexTemplate[] {
   const templates: IndexTemplate[] = [];
   for (const doc of documents) {
     const root = object(doc);
-    if (root.kind !== 'OpensearchIndexTemplate') continue;
-    const spec = object(root.spec);
-    const template = object(spec.template);
-    const patterns = Array.isArray(spec.indexPatterns)
-      ? spec.indexPatterns.filter((pattern): pattern is string => typeof pattern === 'string')
-      : [];
+    const isCrd = root.kind === 'OpensearchIndexTemplate';
+    const hasDirectPatterns = Array.isArray(root.index_patterns) || Array.isArray(root.indexPatterns);
+    if (!isCrd && !hasDirectPatterns) continue;
+    const spec = isCrd ? object(root.spec) : root;
+    const template = object(spec.template ?? root.template);
+    const rawPatterns = Array.isArray(spec.indexPatterns)
+      ? spec.indexPatterns
+      : Array.isArray(spec.index_patterns)
+        ? spec.index_patterns
+        : [];
+    const patterns = rawPatterns.filter((pattern): pattern is string => typeof pattern === 'string');
     if (!patterns.length) continue;
-    const name = String(object(root.metadata).name || source);
+    const name = String(object(root.metadata).name || root.name || source);
     const aliases = Object.keys(object(template.aliases));
     const settings = object(template.settings);
     const nestedIsm = object(object(settings.plugins).index_state_management);

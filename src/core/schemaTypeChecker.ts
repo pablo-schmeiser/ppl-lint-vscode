@@ -45,6 +45,10 @@ const TEMPORAL_TYPES = new Set<PplType>(['date', 'time', 'timestamp']);
 const SPAN_INTERVAL_PATTERN =
   /^\d+(?:\.\d+)?(?:ms|s|m|h|d|w|M|q|y|millisecond|second|minute|hour|day|week|month|quarter|year)s?$/;
 
+export function hasTemplatePlaceholder(value: string): boolean {
+  return /\{\{[^}]*\}\}|\$\{[^}]*\}/.test(value);
+}
+
 function supportsCast(source: PplType, target: PplType): boolean {
   if (source === target || target === 'string') return true;
   if (source === 'string') {
@@ -60,7 +64,9 @@ function fieldReferenceDiagnostics(identifier: IdentifierNode, fields: Map<strin
   diagnostics: CoreDiagnostic[];
   type: ExpressionType;
 } {
-  if (identifier.name === '*') return { diagnostics: [], type: 'unknown' };
+  if (identifier.name === '*' || hasTemplatePlaceholder(identifier.name)) {
+    return { diagnostics: [], type: 'unknown' };
+  }
   const field = fields.get(identifier.name);
   const types = field ? mappedTypes(field) : [];
   if (!field || types.length === 0) {
@@ -99,7 +105,9 @@ function mismatch(message: string, span: Span, diagnostics: CoreDiagnostic[]): v
 }
 
 function inferField(identifier: IdentifierNode, fields: Map<string, KnownField>, diagnostics: CoreDiagnostic[]): InferredExpression {
-  if (identifier.name === '*') return { type: 'unknown', isConstant: false };
+  if (identifier.name === '*' || hasTemplatePlaceholder(identifier.name)) {
+    return { type: 'unknown', isConstant: false };
+  }
   const field = fields.get(identifier.name);
   const types = field ? mappedTypes(field) : [];
   if (!field || types.length === 0) {
@@ -135,7 +143,11 @@ function widerNumeric(left: PplType, right: PplType): PplType {
 }
 
 function isNumericString(value: string | number | boolean | null | undefined): boolean {
-  return typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value));
+  return (
+    typeof value === 'string' &&
+    value.trim() !== '' &&
+    (Number.isFinite(Number(value)) || hasTemplatePlaceholder(value))
+  );
 }
 
 function coerceStringToNumber(
@@ -232,13 +244,15 @@ function checkArguments(
     }
 
     const expression = call.arguments[index];
-    if (argumentValid && signature.booleanLiteralArguments?.includes(index) && !isBooleanLiteral(expression)) {
+    const isPlaceholderExpr =
+      expression.type === 'Identifier' && hasTemplatePlaceholder((expression as IdentifierNode).name);
+    if (argumentValid && !isPlaceholderExpr && signature.booleanLiteralArguments?.includes(index) && !isBooleanLiteral(expression)) {
       mismatch(`Function '${call.functionName}' argument ${index + 1} must be a boolean literal.`, expression.span, diagnostics);
     }
-    if (argumentValid && signature.integerLiteralArguments?.includes(index) && !isIntegerLiteral(expression)) {
+    if (argumentValid && !isPlaceholderExpr && signature.integerLiteralArguments?.includes(index) && !isIntegerLiteral(expression)) {
       mismatch(`Function '${call.functionName}' argument ${index + 1} must be an integer literal.`, expression.span, diagnostics);
     }
-    if (argumentValid && signature.fractionArguments?.includes(index) &&
+    if (argumentValid && !isPlaceholderExpr && signature.fractionArguments?.includes(index) &&
         (!argument.isConstant || typeof argument.constantValue !== 'number' || argument.constantValue < 0 || argument.constantValue > 1)) {
       mismatch(`Function '${call.functionName}' argument ${index + 1} must be a constant fraction in the range [0, 1].`, expression.span, diagnostics);
     }
@@ -542,6 +556,9 @@ function applyStage(
     const lookup = stage as LookupStageNode;
 
     if (!isSourceIncluded(lookup.index.name, includedIndexes)) {
+      if (hasTemplatePlaceholder(lookup.index.name)) {
+        return { fields, certain: false };
+      }
       diagnostics.push({
         code: 'PPL011',
         message: `Lookup index '${lookup.index.name}' is not included by pplLinter.includedIndexes.`,
@@ -553,6 +570,9 @@ function applyStage(
 
     const lookupFields = resolveSource(templates, lookup.index.name, includedIndexes);
     if (lookupFields.size === 0) {
+      if (hasTemplatePlaceholder(lookup.index.name)) {
+        return { fields, certain: false };
+      }
       diagnostics.push({
         code: 'PPL011',
         message: `No configured index template or alias matches lookup index '${lookup.index.name}'.`,
@@ -704,7 +724,11 @@ export function checkSchemaTypes(
   includedIndexes: readonly string[] = []
 ): CoreDiagnostic[] {
   if (!schemaEnabled || query.length === 0 || ast.source.type !== 'SourceStage' || ast.syntaxErrors.length > 0) return [];
-  if (!isSourceIncluded(ast.source.indexName, includedIndexes)) {
+  const normalizedSourceIndex = hasTemplatePlaceholder(ast.source.indexName)
+    ? ast.source.indexName.replace(/\{\{[^}]*\}\}|\$\{[^}]*\}/g, '*')
+    : ast.source.indexName;
+  if (!isSourceIncluded(ast.source.indexName, includedIndexes) && !isSourceIncluded(normalizedSourceIndex, includedIndexes)) {
+    if (hasTemplatePlaceholder(ast.source.indexName)) return [];
     return [{
       code: 'PPL011',
       message: `Source '${ast.source.indexName}' is not included by pplLinter.includedIndexes.`,
@@ -713,10 +737,15 @@ export function checkSchemaTypes(
     }];
   }
   if (templates.length === 0) {
+    if (hasTemplatePlaceholder(ast.source.indexName)) return [];
     return [{ code: 'PPL011', message: `No index templates were loaded for source '${ast.source.indexName}'.`, severity: 'error', span: ast.source.span }];
   }
-  const fields = resolveSource(templates, ast.source.indexName);
+  let fields = resolveSource(templates, ast.source.indexName);
+  if (fields.size === 0 && normalizedSourceIndex !== ast.source.indexName) {
+    fields = resolveSource(templates, normalizedSourceIndex);
+  }
   if (fields.size === 0) {
+    if (hasTemplatePlaceholder(ast.source.indexName)) return [];
     return [{ code: 'PPL011', message: `No configured index template or alias matches source '${ast.source.indexName}'.`, severity: 'error', span: ast.source.span }];
   }
   const diagnostics: CoreDiagnostic[] = [];

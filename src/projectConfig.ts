@@ -16,7 +16,7 @@ export interface PplCliConfig {
   queries: string[];
   corpusPaths: string[];
   templatePaths: string[];
-  stdinFormat: 'ppl' | 'yaml' | 'toml' | 'json';
+  stdinFormat: 'ppl' | 'yaml' | 'toml' | 'json' | 'ndjson';
   outputFormat: 'text' | 'json';
   saveOpenSearchCache?: string;
 }
@@ -66,6 +66,13 @@ const DEFAULT_EMBEDDED_RULES: EmbeddedRuleConfig[] = [
     filePattern: '**/*.json',
     format: 'json',
     keyPatterns: ['ppl', 'query', 'ppl_query'],
+    heuristicDetection: false,
+  },
+  {
+    id: 'ndjson-saved-objects',
+    filePattern: '**/*.ndjson',
+    format: 'ndjson',
+    keyPatterns: ['ppl', 'query', 'ppl_query', '*.ppl', '*.query', '*.ppl_query'],
     heuristicDetection: false,
   },
 ];
@@ -153,8 +160,13 @@ function validateEmbeddedRules(value: unknown): EmbeddedRuleConfig[] {
     if (typeof rule.id !== 'string' || typeof rule.filePattern !== 'string') {
       throw new Error(`pplLinter.embedded[${index}] requires string id and filePattern values.`);
     }
-    if (rule.format !== 'yaml' && rule.format !== 'toml' && rule.format !== 'json') {
-      throw new Error(`pplLinter.embedded[${index}].format must be yaml, toml, or json.`);
+    if (
+      rule.format !== 'yaml' &&
+      rule.format !== 'toml' &&
+      rule.format !== 'json' &&
+      rule.format !== 'ndjson'
+    ) {
+      throw new Error(`pplLinter.embedded[${index}].format must be yaml, toml, json, or ndjson.`);
     }
     requireStringArray(rule.keyPatterns, `pplLinter.embedded[${index}].keyPatterns`);
     if (rule.heuristicDetection !== undefined && typeof rule.heuristicDetection !== 'boolean') {
@@ -228,8 +240,9 @@ function validateCliConfig(value: unknown): PplCliConfigOverrides {
   }
   if (config.stdinFormat !== undefined &&
     config.stdinFormat !== 'ppl' && config.stdinFormat !== 'yaml' &&
-    config.stdinFormat !== 'toml' && config.stdinFormat !== 'json') {
-    throw new Error('cli.stdinFormat must be ppl, yaml, toml, or json.');
+    config.stdinFormat !== 'toml' && config.stdinFormat !== 'json' &&
+    config.stdinFormat !== 'ndjson') {
+    throw new Error('cli.stdinFormat must be ppl, yaml, toml, json, or ndjson.');
   }
   if (config.outputFormat !== undefined && config.outputFormat !== 'text' && config.outputFormat !== 'json') {
     throw new Error('cli.outputFormat must be text or json.');

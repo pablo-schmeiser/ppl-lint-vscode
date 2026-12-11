@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { PplLinter } from '../../src/core/linter';
+import { parseIndexTemplateDocuments } from '../../src/core/indexTemplates';
 import { extractQueries, resolveKeyPatterns } from '../../src/extractors/extractor';
-import { LineOffsetSourceMap } from '../../src/extractors/sourcemap';
+import { LineOffsetSourceMap, UnmappableSourceMap } from '../../src/extractors/sourcemap';
 import { Span } from '../../src/types';
 
 describe('SourceCoordinateMap', () => {
@@ -84,18 +86,46 @@ rule:
     expect(queries).toEqual([]);
   });
 
-  it('does not map decoded or folded scalars to approximate positions', () => {
-    for (const yaml of [
-      'query: "source=logs\\n| stat count()"',
-      'query: >\n  source=logs\n  | stat count()\n',
-    ]) {
-      const [query] = extractQueries(yaml, 'yaml', ['query'], false);
-      expect(query.sourceMap.translate({
-        start: { line: 0, col: 0, offset: 0 },
-        end: { line: 0, col: 6, offset: 6 },
-      })).toBeUndefined();
-      expect(query.sourceMap.toSnippet({ line: 1, col: 4 }, query.rawText)).toBeUndefined();
-    }
+  it('maps decoded double-quoted, single-quoted, and folded YAML scalars to exact host character coordinates', () => {
+    const doubleQuotedYaml = 'query: "source=logs\\n| stat count()"';
+    const [dqQuery] = extractQueries(doubleQuotedYaml, 'yaml', ['query'], false);
+    const statOffset = dqQuery.rawText.indexOf('stat');
+    const statSpan: Span = {
+      start: { line: 1, col: 2, offset: statOffset },
+      end: { line: 1, col: 6, offset: statOffset + 4 },
+    };
+    const dqMapped = dqQuery.sourceMap.translate(statSpan);
+    expect(dqMapped).toEqual({
+      start: { line: 0, col: doubleQuotedYaml.indexOf('stat') },
+      end: { line: 0, col: doubleQuotedYaml.indexOf('stat') + 4 },
+    });
+    expect(dqQuery.sourceMap.toSnippet({ line: 0, col: doubleQuotedYaml.indexOf('stat') }, dqQuery.rawText)).toEqual({
+      line: 1,
+      col: 2,
+    });
+    expect(dqQuery.sourceMap.formatReplacement?.(statSpan, 'line1\n"line2"')).toBe('line1\\n\\"line2\\"');
+
+    const foldedYaml = 'query: >\n  source=logs\n  | stat count()\n';
+    const [foldedQuery] = extractQueries(foldedYaml, 'yaml', ['query'], false);
+    const foldedStatIdx = foldedQuery.rawText.indexOf('stat');
+    const foldedMapped = foldedQuery.sourceMap.translate({
+      start: { line: 0, col: foldedStatIdx, offset: foldedStatIdx },
+      end: { line: 0, col: foldedStatIdx + 4, offset: foldedStatIdx + 4 },
+    });
+    expect(foldedMapped).toEqual({
+      start: { line: 2, col: 4 },
+      end: { line: 2, col: 8 },
+    });
+    expect(foldedQuery.sourceMap.toSnippet({ line: 2, col: 4 }, foldedQuery.rawText)).toEqual({
+      line: 0,
+      col: foldedStatIdx,
+    });
+
+    const unmappable = new UnmappableSourceMap();
+    expect(unmappable.translate({
+      start: { line: 0, col: 0, offset: 0 },
+      end: { line: 0, col: 6, offset: 6 },
+    })).toBeUndefined();
   });
 });
 
@@ -126,13 +156,36 @@ describe('JSON Extractor', () => {
     expect(hostRange.start.col).toBeGreaterThan(0);
   });
 
-  it('does not offer approximate positions for escaped JSON strings', () => {
-    const [query] = extractQueries('{"query":"source=logs\\n| stat count()"}', 'json', ['query'], false);
+  it('maps escaped JSON strings to exact host character coordinates and extracts NDJSON lines', () => {
+    const jsonText = '{"query":"source=logs\\n| stat count()"}';
+    const [query] = extractQueries(jsonText, 'json', ['query'], false);
     expect(query.rawText).toContain('\n');
-    expect(query.sourceMap.translate({
+    const jsonStatSpan: Span = {
       start: { line: 1, col: 2, offset: 14 },
       end: { line: 1, col: 6, offset: 18 },
-    })).toBeUndefined();
+    };
+    const mapped = query.sourceMap.translate(jsonStatSpan);
+    expect(mapped).toEqual({
+      start: { line: 0, col: jsonText.indexOf('stat') },
+      end: { line: 0, col: jsonText.indexOf('stat') + 4 },
+    });
+    expect(query.sourceMap.formatReplacement?.(jsonStatSpan, 'stats\n"count"')).toBe('stats\\n\\"count\\"');
+
+    const ndjson = [
+      '{"id":"1","attributes":{"query":"source=logs | head 5"}}',
+      '{"id":"2","attributes":{"query":"source=metrics\\n| stat avg(cpu)"}}',
+    ].join('\n');
+    const ndjsonQueries = extractQueries(ndjson, 'ndjson', ['*.query'], false);
+    expect(ndjsonQueries).toHaveLength(2);
+    expect(ndjsonQueries[0].keyPath).toBe('0.attributes.query');
+    expect(ndjsonQueries[1].keyPath).toBe('1.attributes.query');
+    const secondStatOffset = ndjsonQueries[1].rawText.indexOf('stat');
+    const secondMapped = ndjsonQueries[1].sourceMap.translate({
+      start: { line: 1, col: 2, offset: secondStatOffset },
+      end: { line: 1, col: 6, offset: secondStatOffset + 4 },
+    });
+    expect(secondMapped?.start.line).toBe(1);
+    expect(secondMapped?.start.col).toBe(ndjson.split('\n')[1].indexOf('stat'));
   });
 });
 
@@ -158,13 +211,35 @@ source=app_logs
     expect(queries).toEqual([]);
   });
 
-  it('does not map escaped TOML basic strings as raw positions', () => {
-    const [query] = extractQueries('query = "source=logs\\n| stat count()"', 'toml', ['query'], false);
+  it('maps escaped TOML basic strings to exact host character coordinates and supports inline tables, quoted keys, and array-of-tables', () => {
+    const tomlText = 'query = "source=logs\\n| stat count()"';
+    const [query] = extractQueries(tomlText, 'toml', ['query'], false);
     expect(query.rawText).toBe('source=logs\n| stat count()');
+    const statIdx = query.rawText.indexOf('stat');
     expect(query.sourceMap.translate({
-      start: { line: 0, col: 0, offset: 0 },
-      end: { line: 0, col: 6, offset: 6 },
-    })).toBeUndefined();
+      start: { line: 1, col: 2, offset: statIdx },
+      end: { line: 1, col: 6, offset: statIdx + 4 },
+    })).toEqual({
+      start: { line: 0, col: tomlText.indexOf('stat') },
+      end: { line: 0, col: tomlText.indexOf('stat') + 4 },
+    });
+
+    const complexToml = `
+["service.panel"]
+"ppl.query" = "source=logs | head 5"
+
+[[detectors]]
+rule = { query = "source=auth | where status == 401", enabled = true }
+
+[[detectors]]
+rule = { query = 'source=network | stats count()' }
+`;
+    const extracted = extractQueries(complexToml, 'toml', ['*'], true);
+    expect(extracted.map((q) => ({ keyPath: q.keyPath, rawText: q.rawText }))).toEqual([
+      { keyPath: 'service.panel.ppl.query', rawText: 'source=logs | head 5' },
+      { keyPath: 'detectors.0.rule.query', rawText: 'source=auth | where status == 401' },
+      { keyPath: 'detectors.1.rule.query', rawText: 'source=network | stats count()' },
+    ]);
   });
 
   it('maps indented TOML multiline text at its original column', () => {
@@ -268,5 +343,49 @@ default_query: "source=legacy | stats count()"
     expect(queries).toHaveLength(1);
     expect(queries[0].keyPath).toBe('custom_key');
     expect(queries[0].rawText).toBe('source=logs | where code == 200');
+  });
+});
+
+describe('Template Placeholder Support ({{...}} and ${...})', () => {
+  it('lints parameterized queries without false syntax or schema errors while catching real errors', () => {
+    const templates = parseIndexTemplateDocuments([
+      {
+        name: 'logs-template',
+        index_patterns: ['logs-*'],
+        template: {
+          mappings: {
+            properties: {
+              status: { type: 'integer' },
+              host: { type: 'keyword' },
+            },
+          },
+        },
+      },
+    ]);
+    const linter = new PplLinter();
+
+    // Valid parameterized query with Jinja/Mustache and env placeholders
+    const validDiags = linter.lint(
+      'source=logs-{{env}}-* | where status == {{status_code}} and {{dynamic_field}} != "" | dedup {{dedup_limit}} host | head ${max_rows}',
+      templates,
+      true
+    );
+    expect(validDiags).toEqual([]);
+
+    // Valid query where entire source index is a placeholder
+    const dynamicSourceDiags = linter.lint(
+      'source={{index_pattern}} | where status >= 500 | head {{limit}}',
+      templates,
+      true
+    );
+    expect(dynamicSourceDiags).toEqual([]);
+
+    // Still catches real unknown field or unknown command errors alongside placeholders
+    const invalidFieldDiags = linter.lint(
+      'source=logs-{{env}}-* | where status == {{status_code}} | fields nonexistent_field',
+      templates,
+      true
+    );
+    expect(invalidFieldDiags.map((d) => d.code)).toEqual(['PPL012']);
   });
 });

@@ -1,7 +1,15 @@
 import { minimatch } from 'minimatch';
 import * as YAML from 'yaml';
-import { ExtractedQuery, StructuredExtractor } from '../types';
-import { LineMapping, LineOffsetSourceMap, offsetToPosition, UnmappableSourceMap } from './sourcemap';
+import { ExtractedQuery, SourceCoordinateMap, StructuredExtractor } from '../types';
+import {
+  CharacterSpan,
+  LineMapping,
+  LineOffsetSourceMap,
+  offsetToPosition,
+  positionToOffset,
+  SegmentSourceMap,
+  UnmappableSourceMap,
+} from './sourcemap';
 
 export class YamlExtractor implements StructuredExtractor {
   public format: 'yaml' = 'yaml';
@@ -82,17 +90,16 @@ export class YamlExtractor implements StructuredExtractor {
     node: YAML.Scalar,
     documentText: string,
     hostLines: string[]
-  ): LineOffsetSourceMap | UnmappableSourceMap {
-    const lineMap: LineMapping[] = [];
+  ): SourceCoordinateMap {
     const textVal = String(node.value);
     const snippetLines = textVal.split(/\r?\n/);
 
     const range = node.range || [0, 0, 0];
     const scalarStartOffset = range[0];
-
-    if (node.type === 'BLOCK_FOLDED') return new UnmappableSourceMap();
+    const scalarEndOffset = range[1];
 
     if (node.type === 'BLOCK_LITERAL') {
+      const lineMap: LineMapping[] = [];
       const indicatorPos = offsetToPosition(documentText, scalarStartOffset);
       const startHostLine = indicatorPos.line + 1;
 
@@ -116,34 +123,220 @@ export class YamlExtractor implements StructuredExtractor {
 
         lineMap.push({ hostLine, hostColOffset });
       }
-    } else {
-      // Inline scalar (quoted or plain)
-      const isQuoted =
-        documentText[scalarStartOffset] === '"' ||
-        documentText[scalarStartOffset] === "'";
-      const contentStartOffset = isQuoted
-        ? scalarStartOffset + 1
-        : scalarStartOffset;
-      const rawContent = documentText.slice(
-        contentStartOffset,
-        range[1] - (isQuoted ? 1 : 0)
-      );
-      if (rawContent !== textVal) return new UnmappableSourceMap();
-      const startPos = offsetToPosition(documentText, contentStartOffset);
+      return new LineOffsetSourceMap(lineMap);
+    }
 
+    if (node.type === 'BLOCK_FOLDED') {
+      return this.buildBlockFoldedSourceMap(documentText, hostLines, scalarStartOffset, textVal);
+    }
+
+    if (node.type === 'QUOTE_DOUBLE') {
+      return this.buildDoubleQuotedSourceMap(documentText, scalarStartOffset + 1, scalarEndOffset - 1, textVal);
+    }
+
+    if (node.type === 'QUOTE_SINGLE') {
+      return this.buildSingleQuotedSourceMap(documentText, scalarStartOffset + 1, scalarEndOffset - 1, textVal);
+    }
+
+    // Plain scalar
+    const rawContent = documentText.slice(scalarStartOffset, scalarEndOffset);
+    if (rawContent === textVal) {
+      const lineMap: LineMapping[] = [];
+      const startPos = offsetToPosition(documentText, scalarStartOffset);
       for (let i = 0; i < snippetLines.length; i++) {
         const hostLine = startPos.line + i;
         const hostLineText = hostLines[hostLine] || '';
-        const hostColOffset =
-          i === 0
-            ? startPos.col
-            : Math.max(0, hostLineText.search(/\S/));
-
+        const hostColOffset = i === 0 ? startPos.col : Math.max(0, hostLineText.search(/\S/));
         lineMap.push({ hostLine, hostColOffset });
       }
+      return new LineOffsetSourceMap(lineMap);
     }
 
-    return new LineOffsetSourceMap(lineMap);
+    return this.buildPlainFoldedSourceMap(documentText, scalarStartOffset, scalarEndOffset, textVal);
+  }
+
+  private buildBlockFoldedSourceMap(
+    documentText: string,
+    hostLines: string[],
+    scalarStartOffset: number,
+    textVal: string
+  ): SourceCoordinateMap {
+    const indicatorPos = offsetToPosition(documentText, scalarStartOffset);
+    const startHostLine = indicatorPos.line + 1;
+    if (startHostLine >= hostLines.length) return new UnmappableSourceMap();
+
+    const firstNonEmptyLine = hostLines.slice(startHostLine).find((l) => l.trim().length > 0);
+    const baseIndent = firstNonEmptyLine ? Math.max(0, firstNonEmptyLine.search(/\S/)) : 0;
+
+    const charSpans: CharacterSpan[] = [];
+    let snippetIdx = 0;
+    let hostLineIdx = startHostLine;
+
+    while (snippetIdx < textVal.length && hostLineIdx < hostLines.length) {
+      const hostLineText = hostLines[hostLineIdx];
+      const lineStartOffset = positionToOffset(documentText, { line: hostLineIdx, col: 0 });
+      if (lineStartOffset === undefined) return new UnmappableSourceMap();
+
+      const contentCol = Math.min(baseIndent, hostLineText.length);
+      const lineContent = hostLineText.slice(contentCol);
+
+      if (lineContent.length > 0 && textVal.startsWith(lineContent, snippetIdx)) {
+        for (let i = 0; i < lineContent.length; i++) {
+          charSpans.push({
+            hostStartOffset: lineStartOffset + contentCol + i,
+            hostEndOffset: lineStartOffset + contentCol + i + 1,
+          });
+        }
+        snippetIdx += lineContent.length;
+      } else if (lineContent.length > 0) {
+        return new UnmappableSourceMap();
+      }
+
+      if (snippetIdx < textVal.length && (textVal[snippetIdx] === ' ' || textVal[snippetIdx] === '\n')) {
+        const newlineOffset = lineStartOffset + hostLineText.length;
+        charSpans.push({
+          hostStartOffset: newlineOffset,
+          hostEndOffset: Math.min(documentText.length, newlineOffset + 1),
+          isEscaped: textVal[snippetIdx] === ' ',
+        });
+        snippetIdx++;
+      }
+      hostLineIdx++;
+    }
+
+    if (charSpans.length !== textVal.length) {
+      return new UnmappableSourceMap();
+    }
+    return new SegmentSourceMap(documentText, textVal, charSpans, 'block');
+  }
+
+  private buildDoubleQuotedSourceMap(
+    documentText: string,
+    contentStart: number,
+    contentEnd: number,
+    textVal: string
+  ): SourceCoordinateMap {
+    const charSpans: CharacterSpan[] = [];
+    let cursor = contentStart;
+
+    while (cursor < contentEnd && charSpans.length < textVal.length) {
+      const ch = documentText[cursor];
+      if (ch === '\\' && cursor + 1 < contentEnd) {
+        const next = documentText[cursor + 1];
+        if (next === '\n' || (next === '\r' && documentText[cursor + 2] === '\n')) {
+          // Escaped line break in YAML double-quoted scalar: consumes backslash, newline, and leading spaces
+          cursor += next === '\r' ? 3 : 2;
+          while (cursor < contentEnd && (documentText[cursor] === ' ' || documentText[cursor] === '\t')) {
+            cursor++;
+          }
+          continue;
+        }
+        if (next === 'x' && cursor + 4 <= contentEnd) {
+          charSpans.push({ hostStartOffset: cursor, hostEndOffset: cursor + 4, isEscaped: true });
+          cursor += 4;
+          continue;
+        }
+        if (next === 'u' && cursor + 6 <= contentEnd) {
+          charSpans.push({ hostStartOffset: cursor, hostEndOffset: cursor + 6, isEscaped: true });
+          cursor += 6;
+          continue;
+        }
+        if (next === 'U' && cursor + 10 <= contentEnd) {
+          charSpans.push({ hostStartOffset: cursor, hostEndOffset: cursor + 10, isEscaped: true });
+          cursor += 10;
+          continue;
+        }
+        charSpans.push({ hostStartOffset: cursor, hostEndOffset: cursor + 2, isEscaped: true });
+        cursor += 2;
+        continue;
+      }
+
+      if (ch === '\n' || ch === '\r') {
+        const foldStart = cursor;
+        if (ch === '\r' && documentText[cursor + 1] === '\n') cursor += 2;
+        else cursor++;
+        while (cursor < contentEnd && (documentText[cursor] === ' ' || documentText[cursor] === '\t')) {
+          cursor++;
+        }
+        charSpans.push({ hostStartOffset: foldStart, hostEndOffset: cursor, isEscaped: true });
+        continue;
+      }
+
+      charSpans.push({ hostStartOffset: cursor, hostEndOffset: cursor + 1 });
+      cursor++;
+    }
+
+    if (charSpans.length !== textVal.length) {
+      return new UnmappableSourceMap();
+    }
+    return new SegmentSourceMap(documentText, textVal, charSpans, 'double');
+  }
+
+  private buildSingleQuotedSourceMap(
+    documentText: string,
+    contentStart: number,
+    contentEnd: number,
+    textVal: string
+  ): SourceCoordinateMap {
+    const charSpans: CharacterSpan[] = [];
+    let cursor = contentStart;
+
+    while (cursor < contentEnd && charSpans.length < textVal.length) {
+      const ch = documentText[cursor];
+      if (ch === "'" && documentText[cursor + 1] === "'") {
+        charSpans.push({ hostStartOffset: cursor, hostEndOffset: cursor + 2, isEscaped: true });
+        cursor += 2;
+        continue;
+      }
+      if (ch === '\n' || ch === '\r') {
+        const foldStart = cursor;
+        if (ch === '\r' && documentText[cursor + 1] === '\n') cursor += 2;
+        else cursor++;
+        while (cursor < contentEnd && (documentText[cursor] === ' ' || documentText[cursor] === '\t')) {
+          cursor++;
+        }
+        charSpans.push({ hostStartOffset: foldStart, hostEndOffset: cursor, isEscaped: true });
+        continue;
+      }
+      charSpans.push({ hostStartOffset: cursor, hostEndOffset: cursor + 1 });
+      cursor++;
+    }
+
+    if (charSpans.length !== textVal.length) {
+      return new UnmappableSourceMap();
+    }
+    return new SegmentSourceMap(documentText, textVal, charSpans, 'single-yaml');
+  }
+
+  private buildPlainFoldedSourceMap(
+    documentText: string,
+    contentStart: number,
+    contentEnd: number,
+    textVal: string
+  ): SourceCoordinateMap {
+    const charSpans: CharacterSpan[] = [];
+    let cursor = contentStart;
+
+    while (cursor < contentEnd && charSpans.length < textVal.length) {
+      const ch = documentText[cursor];
+      if (ch === '\n' || ch === '\r') {
+        const foldStart = cursor;
+        if (ch === '\r' && documentText[cursor + 1] === '\n') cursor += 2;
+        else cursor++;
+        while (cursor < contentEnd && (documentText[cursor] === ' ' || documentText[cursor] === '\t')) {
+          cursor++;
+        }
+        charSpans.push({ hostStartOffset: foldStart, hostEndOffset: cursor, isEscaped: true });
+        continue;
+      }
+      charSpans.push({ hostStartOffset: cursor, hostEndOffset: cursor + 1 });
+      cursor++;
+    }
+
+    if (charSpans.length !== textVal.length) {
+      return new UnmappableSourceMap();
+    }
+    return new SegmentSourceMap(documentText, textVal, charSpans, 'plain');
   }
 }
 

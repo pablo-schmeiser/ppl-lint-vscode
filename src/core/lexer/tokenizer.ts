@@ -174,8 +174,8 @@ export class Tokenizer {
         continue;
       }
 
-      // Identifiers / Keywords
-      if (this.isIdentifierStart(char)) {
+      // Identifiers / Keywords / Template placeholders ({{...}} or ${...})
+      if (this.isIdentifierStart(char) || this.isTemplatePlaceholderStart()) {
         this.tokenizeIdentifierOrKeyword(startPos);
         continue;
       }
@@ -226,13 +226,15 @@ export class Tokenizer {
     value: string,
     start: Position,
     end: Position,
-    unclosed?: boolean
+    unclosed?: boolean,
+    isTemplatePlaceholder?: boolean
   ): void {
     this.tokens.push({
       type,
       value,
       span: { start, end },
       ...(unclosed ? { unclosed: true } : {}),
+      ...(isTemplatePlaceholder ? { isTemplatePlaceholder: true } : {}),
     });
   }
 
@@ -390,11 +392,28 @@ export class Tokenizer {
 
   private tokenizeIdentifierOrKeyword(startPos: Position): void {
     let value = '';
-    while (!this.isAtEnd() && this.isIdentifierPart(this.peek())) {
-      value += this.advance();
+    let hasTemplatePlaceholder = false;
+    let unclosedPlaceholder = false;
+
+    while (!this.isAtEnd()) {
+      if (this.isTemplatePlaceholderStart()) {
+        hasTemplatePlaceholder = true;
+        const placeholder = this.consumeTemplatePlaceholder();
+        value += placeholder.text;
+        if (placeholder.unclosed) {
+          unclosedPlaceholder = true;
+          break;
+        }
+        continue;
+      }
+      if (this.isIdentifierPart(this.peek())) {
+        value += this.advance();
+        continue;
+      }
+      break;
     }
 
-    if (/^(?:p|perc)$/i.test(value) && this.isDigit(this.peek())) {
+    if (!hasTemplatePlaceholder && /^(?:p|perc)$/i.test(value) && this.isDigit(this.peek())) {
       while (!this.isAtEnd() && this.isDigit(this.peek())) value += this.advance();
       if (this.peek() === '.' && this.isDigit(this.peek(1))) {
         value += this.advance();
@@ -404,6 +423,11 @@ export class Tokenizer {
 
     const upper = value.toUpperCase();
     const endPos = this.currentPos();
+
+    if (hasTemplatePlaceholder) {
+      this.addToken(TokenType.IDENTIFIER, value, startPos, endPos, unclosedPlaceholder, true);
+      return;
+    }
 
     if (upper === 'TRUE' || upper === 'FALSE') {
       this.addToken(TokenType.BOOLEAN_LITERAL, value.toLowerCase(), startPos, endPos);
@@ -421,6 +445,38 @@ export class Tokenizer {
     }
 
     this.addToken(TokenType.IDENTIFIER, value, startPos, endPos);
+  }
+
+  private isTemplatePlaceholderStart(): boolean {
+    const char = this.peek();
+    return (char === '{' && this.peek(1) === '{') || (char === '$' && this.peek(1) === '{');
+  }
+
+  private consumeTemplatePlaceholder(): { text: string; unclosed: boolean } {
+    const isDoubleBrace = this.peek() === '{';
+    let text = this.advance() + this.advance(); // '{{' or '${'
+    let closed = false;
+
+    while (!this.isAtEnd()) {
+      const char = this.peek();
+      if (char === '\n' || char === '\r') {
+        break;
+      }
+      if (isDoubleBrace) {
+        if (char === '}' && this.peek(1) === '}') {
+          text += this.advance() + this.advance();
+          closed = true;
+          break;
+        }
+      } else if (char === '}') {
+        text += this.advance();
+        closed = true;
+        break;
+      }
+      text += this.advance();
+    }
+
+    return { text, unclosed: !closed };
   }
 
   private isDigit(char: string): boolean {

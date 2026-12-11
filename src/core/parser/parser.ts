@@ -123,7 +123,9 @@ export class PplParser {
         const message =
           token.type === TokenType.STRING_LITERAL
             ? 'Unclosed string literal: missing closing quote'
-            : 'Unclosed identifier: missing closing backtick';
+            : token.isTemplatePlaceholder
+              ? 'Unclosed template placeholder: missing closing brace'
+              : 'Unclosed identifier: missing closing backtick';
         this.recordError(message, token.span);
       }
     }
@@ -593,6 +595,9 @@ export class PplParser {
     let count: number | undefined;
     if (this.check(TokenType.NUMBER_LITERAL)) {
       count = Number(this.advance().value);
+    } else if (this.peek().isTemplatePlaceholder) {
+      this.advance();
+      count = 1;
     }
     if (!this.check(TokenType.PIPE) && !this.isAtEnd()) {
       this.recordError('Unexpected argument to head; expected a positive integer', this.peek().span);
@@ -606,7 +611,16 @@ export class PplParser {
 
   private parseDedupStage(): DedupStageNode {
     const startToken = this.advance();
-    const count = this.check(TokenType.NUMBER_LITERAL) ? Number(this.advance().value) : undefined;
+    const hasPlaceholderCount =
+      Boolean(this.peek().isTemplatePlaceholder) &&
+      this.tokens[this.current + 1] !== undefined &&
+      this.isFieldIdentifierToken(this.tokens[this.current + 1], false) &&
+      this.tokens[this.current + 2]?.type !== TokenType.ASSIGN;
+    const count = this.check(TokenType.NUMBER_LITERAL)
+      ? Number(this.advance().value)
+      : hasPlaceholderCount
+        ? (this.advance(), 1)
+        : undefined;
     const fields: IdentifierNode[] = [];
     while (!this.isAtEnd() && !this.check(TokenType.PIPE)) {
       const option = this.peek().value.toLowerCase();
@@ -752,10 +766,10 @@ export class PplParser {
       options[name] = value.type === TokenType.IDENTIFIER
         ? createIdentifierNode(value.value, false, value.span)
         : createLiteralNode(value.value, value.value, value.span);
-      if (['limit', 'start', 'end'].includes(name) && !Number.isFinite(Number(value.value))) {
+      if (['limit', 'start', 'end'].includes(name) && !value.isTemplatePlaceholder && !Number.isFinite(Number(value.value))) {
         this.recordError(`${name} requires a number`, value.span);
       }
-      if (['useother', 'usenull'].includes(name) && value.type !== TokenType.BOOLEAN_LITERAL) {
+      if (['useother', 'usenull'].includes(name) && !value.isTemplatePlaceholder && value.type !== TokenType.BOOLEAN_LITERAL) {
         this.recordError(`${name} requires a boolean`, value.span);
       }
     }

@@ -1,5 +1,5 @@
-import { ExtractedQuery } from '../types';
-import { jsonExtractor } from './json';
+import { ExtractedQuery, HostFormat } from '../types';
+import { jsonExtractor, ndjsonExtractor } from './json';
 import { tomlExtractor } from './toml';
 import { yamlExtractor } from './yaml';
 
@@ -40,7 +40,7 @@ export function resolveKeyPatterns(
 
 export function extractQueries(
   documentText: string,
-  format: 'yaml' | 'toml' | 'json',
+  format: HostFormat,
   keyPatterns: string[] = [],
   heuristic: boolean = true
 ): ExtractedQuery[] {
@@ -51,6 +51,8 @@ export function extractQueries(
       return tomlExtractor.extract(documentText, keyPatterns, heuristic);
     case 'json':
       return jsonExtractor.extract(documentText, keyPatterns, heuristic);
+    case 'ndjson':
+      return ndjsonExtractor.extract(documentText, keyPatterns, heuristic);
     default:
       return [];
   }

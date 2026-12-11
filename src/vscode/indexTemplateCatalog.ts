@@ -1,7 +1,8 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
-import { IndexTemplate, parseIndexTemplates } from '../core/indexTemplates';
-import { absoluteGlobParts, findAbsoluteFiles } from './templateFiles';
+import { IndexTemplate } from '../core/indexTemplates';
+import { absoluteGlobParts, findAbsoluteFiles } from '../schema/templateFiles';
+import { parseIndexTemplates } from '../schema/yamlTemplates';
 
 export class IndexTemplateCatalog implements vscode.Disposable {
   private readonly watcher?: vscode.FileSystemWatcher;

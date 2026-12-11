@@ -5,12 +5,19 @@ import { minimatch } from 'minimatch';
 import { PplLinter } from './core/linter';
 import {
   IndexTemplate,
-  parseIndexTemplates,
   parseOpenSearchIndexMappings,
   parseOpenSearchIndexTemplates,
 } from './core/indexTemplates';
 import { extractQueries, resolveKeyPatterns } from './extractors/extractor';
-import { findAbsoluteFiles } from './vscode/templateFiles';
+import {
+  OpenSearchFetchOptions,
+  OpenSearchFetcher,
+  openSearchIndexMappingUrl,
+  openSearchIndexTemplateUrl,
+  validateOpenSearchDomain,
+} from './schema/openSearchClient';
+import { findAbsoluteFiles } from './schema/templateFiles';
+import { parseIndexTemplates } from './schema/yamlTemplates';
 import {
   createDefaultPplConfig,
   DEFAULT_PPL_CONFIG_FILE,
@@ -18,13 +25,6 @@ import {
   parsePplConfigFile,
   ResolvedPplConfigFile,
 } from './projectConfig';
-import {
-  OpenSearchFetchOptions,
-  OpenSearchFetcher,
-  openSearchIndexMappingUrl,
-  openSearchIndexTemplateUrl,
-  validateOpenSearchDomain,
-} from './vscode/openSearchTemplates';
 import { CoreDiagnostic, Position, PplLinterConfig } from './types';
 
 type InputFormat = 'ppl' | 'yaml' | 'toml' | 'json';

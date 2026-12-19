@@ -1,4 +1,7 @@
 import { Buffer } from 'node:buffer';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import { minimatch } from 'minimatch';
@@ -8,7 +11,10 @@ import {
   parseOpenSearchIndexMappings,
   parseOpenSearchIndexTemplates,
 } from './core/indexTemplates';
+import { defaultRuleRegistry } from './core/rules/registry';
+import { isHostDiagnosticSuppressed, SuppressionMatcher } from './core/suppression';
 import { extractQueries, resolveKeyPatterns } from './extractors/extractor';
+import { positionToOffset } from './extractors/sourcemap';
 import {
   OpenSearchFetchOptions,
   OpenSearchFetcher,
@@ -19,6 +25,8 @@ import {
 import { findAbsoluteFiles } from './schema/templateFiles';
 import { parseIndexTemplates } from './schema/yamlTemplates';
 import {
+  CliFailOnSeverity,
+  CliOutputFormat,
   createDefaultPplConfig,
   DEFAULT_PPL_CONFIG_FILE,
   mergePplConfigFile,
@@ -28,7 +36,7 @@ import {
 import { CoreDiagnostic, Position, PplLinterConfig } from './types';
 
 type InputFormat = 'ppl' | 'yaml' | 'toml' | 'json' | 'ndjson';
-type OutputFormat = 'text' | 'json';
+type OutputFormat = CliOutputFormat;
 
 interface CliOptions {
   queries: string[];
@@ -47,6 +55,16 @@ interface CliOptions {
   openSearchVersion: string;
   inputFormat: InputFormat;
   outputFormat: OutputFormat;
+  outputFile?: string;
+  fix: boolean;
+  fixDryRun: boolean;
+  baselinePath?: string;
+  updateBaseline: boolean;
+  changedOnly: boolean;
+  changedBaseRef: string;
+  maxWarnings?: number;
+  failOn: CliFailOnSeverity;
+  quiet: boolean;
   explicitOptions: Set<string>;
   help: boolean;
 }
@@ -70,9 +88,19 @@ interface CliSource {
   family?: string;
 }
 
+interface ProposedFileEdit {
+  filePath: string;
+  fileLabel: string;
+  startOffset: number;
+  endOffset: number;
+  replacement: string;
+  code: string;
+}
+
 interface CliLintResult {
   diagnostics: CliDiagnostic[];
   queryCount: number;
+  proposedEdits: ProposedFileEdit[];
 }
 
 export interface CliDiagnostic {
@@ -85,6 +113,7 @@ export interface CliDiagnostic {
   severity: CoreDiagnostic['severity'];
   code: string;
   message: string;
+  suggestion?: string;
   corpusId?: string;
   family?: string;
 }
@@ -151,7 +180,16 @@ Lint settings:
   --include-index <pattern>      Limit schema checks (repeatable; default: all)
   --custom-command <name>        Recognize an additional command (repeatable)
   --custom-function <name>       Recognize an additional function (repeatable)
-  --format <format>              text or json (default: ${DEFAULT_CONFIG.cli.outputFormat})
+  --format <format>              text, json, sarif, github, or junit (default: ${DEFAULT_CONFIG.cli.outputFormat})
+  --output-file <path>           Write formatted report to a file in addition to stdout
+  --fix                          Apply safe automated fixes in-place
+  --fix-dry-run                  Preview safe automated fixes without modifying files
+  --baseline <path>              Ignore existing diagnostics recorded in a baseline file
+  --update-baseline              Write current diagnostics to the baseline file and exit 0
+  --changed-only [<git-ref>]     Lint only files changed relative to <git-ref> (default: HEAD)
+  --max-warnings <n>             Fail if warning count exceeds <n>
+  --fail-on <severity>           Severity threshold for non-zero exit: error, warning, or info
+  --quiet                        Report errors only, hiding warnings and info
   -h, --help                     Show this help
 
 Output:
@@ -169,7 +207,9 @@ const OPTIONS_WITH_VALUES = new Set([
   '--config', '--query', '--corpus', '--stdin-format', '--template', '--save-opensearch-cache',
   '--opensearch-url', '--opensearch-username', '--opensearch-template', '--mapping-index',
   '--include-index', '--custom-command', '--custom-function', '--opensearch-version', '--format',
+  '--output-file', '--baseline', '--max-warnings', '--fail-on',
 ]);
+const BOOLEAN_FLAGS = new Set(['--fix', '--fix-dry-run', '--update-baseline', '--changed-only', '--quiet']);
 
 function findConfigPath(args: readonly string[]): string | undefined {
   for (let index = 0; index < args.length; index++) {
@@ -186,6 +226,14 @@ function hasExplicitInputArgs(args: readonly string[]): boolean {
     const argument = args[index];
     if (argument === '--') return index < args.length - 1;
     if (argument === '-' || argument === '--query' || argument === '--corpus') return true;
+    if (argument === '--changed-only') {
+      const next = args[index + 1];
+      if (next && !next.startsWith('-') && !existsSync(path.resolve(next))) {
+        index++;
+      }
+      continue;
+    }
+    if (argument.startsWith('--changed-only=')) continue;
     if (argument.startsWith('-')) {
       if (OPTIONS_WITH_VALUES.has(argument)) index++;
       continue;
@@ -229,6 +277,16 @@ function parseArgs(
     openSearchVersion: config.openSearchVersion,
     inputFormat: cliConfig.stdinFormat,
     outputFormat: cliConfig.outputFormat,
+    outputFile: cliConfig.outputFile ? configRelativePath(cliConfig.outputFile, configDirectory) : undefined,
+    fix: false,
+    fixDryRun: false,
+    baselinePath: cliConfig.baseline ? configRelativePath(cliConfig.baseline, configDirectory) : undefined,
+    updateBaseline: false,
+    changedOnly: false,
+    changedBaseRef: 'HEAD',
+    maxWarnings: cliConfig.maxWarnings,
+    failOn: cliConfig.failOn ?? 'error',
+    quiet: cliConfig.quiet ?? false,
     explicitOptions: new Set<string>(),
     help: args.includes('--help') || args.includes('-h'),
   };
@@ -244,6 +302,28 @@ function parseArgs(
     }
     if (argument === '--') {
       parsePaths = true;
+      continue;
+    }
+    if (argument.startsWith('--changed-only=')) {
+      options.changedOnly = true;
+      options.changedBaseRef = argument.slice('--changed-only='.length) || 'HEAD';
+      options.explicitOptions.add('--changed-only');
+      continue;
+    }
+    if (BOOLEAN_FLAGS.has(argument)) {
+      options.explicitOptions.add(argument);
+      if (argument === '--fix') options.fix = true;
+      else if (argument === '--fix-dry-run') options.fixDryRun = true;
+      else if (argument === '--update-baseline') options.updateBaseline = true;
+      else if (argument === '--quiet') options.quiet = true;
+      else if (argument === '--changed-only') {
+        options.changedOnly = true;
+        const next = args[index + 1];
+        if (next && !next.startsWith('-') && !existsSync(path.resolve(next))) {
+          options.changedBaseRef = next;
+          index++;
+        }
+      }
       continue;
     }
 
@@ -294,14 +374,50 @@ function parseArgs(
         break;
       case '--opensearch-version': options.openSearchVersion = value; options.explicitOptions.add(argument); break;
       case '--format':
-        if (value !== 'text' && value !== 'json') throw new Error(`Unsupported output format '${value}'.`);
+        if (!isOutputFormat(value)) throw new Error(`Unsupported output format '${value}'.`);
         options.outputFormat = value;
+        options.explicitOptions.add(argument);
+        break;
+      case '--output-file':
+        if (!value.trim()) throw new Error('--output-file requires a file path.');
+        options.outputFile = value;
+        options.explicitOptions.add(argument);
+        break;
+      case '--baseline':
+        if (!value.trim()) throw new Error('--baseline requires a file path.');
+        options.baselinePath = value;
+        options.explicitOptions.add(argument);
+        break;
+      case '--max-warnings': {
+        const parsed = Number(value);
+        if (!Number.isInteger(parsed) || parsed < 0) {
+          throw new Error('--max-warnings requires a non-negative integer.');
+        }
+        options.maxWarnings = parsed;
+        options.explicitOptions.add(argument);
+        break;
+      }
+      case '--fail-on':
+        if (value !== 'error' && value !== 'warning' && value !== 'info') {
+          throw new Error(`Unsupported --fail-on severity '${value}'. Use error, warning, or info.`);
+        }
+        options.failOn = value;
         options.explicitOptions.add(argument);
         break;
       default: throw new Error(`Unknown option '${argument}'.`);
     }
   }
   return options;
+}
+
+function isOutputFormat(value: string): value is OutputFormat {
+  return (
+    value === 'text' ||
+    value === 'json' ||
+    value === 'sarif' ||
+    value === 'github' ||
+    value === 'junit'
+  );
 }
 
 function isInputFormat(value: string): value is InputFormat {
@@ -440,24 +556,63 @@ async function readCorpusSources(corpusPaths: string[]): Promise<CliSource[]> {
   return sources;
 }
 
+function resolveGitChangedFiles(baseRef: string, cwd: string): Set<string> {
+  try {
+    const repoRoot = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    const diffOut = execFileSync('git', ['diff', '--name-only', '--diff-filter=ACMR', baseRef], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const untrackedOut = execFileSync('git', ['ls-files', '--others', '--exclude-standard'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const files = new Set<string>();
+    for (const line of `${diffOut}\n${untrackedOut}`.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed) {
+        files.add(path.resolve(repoRoot, trimmed));
+      }
+    }
+    return files;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to resolve changed files from git (ref '${baseRef}'): ${reason}`);
+  }
+}
+
 async function readInputSources(
   options: CliOptions,
   runtime: CliRuntime,
   stdinImplicit: boolean,
-  standaloneExtensions: readonly string[]
+  standaloneExtensions: readonly string[],
+  cwd: string = process.cwd()
 ): Promise<CliSource[]> {
   const sourceFormats = new Map(SOURCE_FORMATS);
   for (const extension of standaloneExtensions) {
     const normalized = extension.startsWith('.') ? extension : `.${extension}`;
     sourceFormats.set(normalized.toLowerCase(), 'ppl');
   }
+  const changedFileSet = options.changedOnly ? resolveGitChangedFiles(options.changedBaseRef, cwd) : undefined;
   const sources: CliSource[] = options.queries.map((text, index) => ({
     label: `<query ${index + 1}>`,
     text,
     format: 'ppl',
   }));
   sources.push(...await readCorpusSources(options.corpusPaths));
-  const inputPaths = stdinImplicit ? ['-', ...options.paths] : options.paths;
+
+  let inputPaths = stdinImplicit ? ['-', ...options.paths] : [...options.paths];
+  if (options.changedOnly && inputPaths.length === 0 && changedFileSet) {
+    inputPaths = [...changedFileSet].filter(
+      (filePath) => existsSync(filePath) && sourceFormats.has(path.extname(filePath).toLowerCase())
+    );
+  }
   let stdinRead = false;
 
   for (const input of inputPaths) {
@@ -471,6 +626,7 @@ async function readInputSources(
 
     const files = await collectFiles(input, new Set(sourceFormats.keys()), 'input');
     for (const filePath of files) {
+      if (changedFileSet && !changedFileSet.has(path.resolve(filePath))) continue;
       const text = await readFile(filePath, 'utf8');
       const format = sourceFormats.get(path.extname(filePath).toLowerCase());
       if (!format) continue;
@@ -617,7 +773,8 @@ function makeDiagnostic(
   diagnostic: CoreDiagnostic,
   start: Position,
   end: Position,
-  corpusMetadata?: Pick<CliSource, 'corpusId' | 'family'>
+  corpusMetadata?: Pick<CliSource, 'corpusId' | 'family'>,
+  suggestion?: string
 ): CliDiagnostic {
   return {
     file,
@@ -629,6 +786,7 @@ function makeDiagnostic(
     severity: diagnostic.severity,
     code: diagnostic.code,
     message: diagnostic.message,
+    ...(suggestion ? { suggestion } : {}),
     ...(corpusMetadata?.corpusId ? { corpusId: corpusMetadata.corpusId } : {}),
     ...(corpusMetadata?.family ? { family: corpusMetadata.family } : {}),
   };
@@ -642,6 +800,7 @@ function lintSources(
   config: PplLinterConfig
 ): CliLintResult {
   const diagnostics: CliDiagnostic[] = [];
+  const proposedEdits: ProposedFileEdit[] = [];
   let queryCount = 0;
   const embeddedRules = config.embedded;
 
@@ -649,13 +808,32 @@ function lintSources(
     if (source.format === 'ppl') {
       queryCount++;
       for (const diagnostic of linter.lint(source.text, templates, schemaEnabled)) {
+        const suggestion = diagnostic.data?.suggestion;
+        if (suggestion && source.filePath && !source.keyPath) {
+          const replaceSpan = diagnostic.data?.replaceSpan ?? diagnostic.span;
+          const startOffset =
+            replaceSpan.start.offset ?? positionToOffset(source.text, replaceSpan.start);
+          const endOffset =
+            replaceSpan.end.offset ?? positionToOffset(source.text, replaceSpan.end);
+          if (startOffset !== undefined && endOffset !== undefined && startOffset <= endOffset) {
+            proposedEdits.push({
+              filePath: source.filePath,
+              fileLabel: source.label,
+              startOffset,
+              endOffset,
+              replacement: suggestion,
+              code: diagnostic.code,
+            });
+          }
+        }
         diagnostics.push(makeDiagnostic(
           source.label,
           source.keyPath,
           diagnostic,
           diagnostic.span.start,
           diagnostic.span.end,
-          source
+          source,
+          suggestion
         ));
       }
       continue;
@@ -670,26 +848,336 @@ function lintSources(
       overrideDefaults: config.overrideDefaultKeyPatterns,
     });
     const queries = extractQueries(source.text, source.format, patterns, rule.heuristicDetection);
+    const hostSuppression = /ppl-lint-(?:disable|enable)/i.test(source.text)
+      ? new SuppressionMatcher(source.text)
+      : undefined;
     queryCount += queries.length;
     for (const query of queries) {
       for (const diagnostic of linter.lint(query.rawText, templates, schemaEnabled)) {
         const hostRange = query.sourceMap.translate(diagnostic.span);
         if (!hostRange) continue;
+        if (isHostDiagnosticSuppressed(hostSuppression, query.sourceMap, diagnostic, hostRange.start.line)) {
+          continue;
+        }
+        const rawSuggestion = diagnostic.data?.suggestion;
+        const replaceSpan = diagnostic.data?.replaceSpan ?? diagnostic.span;
+        const formattedSuggestion = rawSuggestion
+          ? (query.sourceMap.formatReplacement
+              ? query.sourceMap.formatReplacement(replaceSpan, rawSuggestion)
+              : rawSuggestion)
+          : undefined;
+        if (formattedSuggestion !== undefined && source.filePath) {
+          const replaceHostRange = query.sourceMap.translate(replaceSpan);
+          if (replaceHostRange) {
+            const startOffset = positionToOffset(source.text, replaceHostRange.start);
+            const endOffset = positionToOffset(source.text, replaceHostRange.end);
+            if (startOffset !== undefined && endOffset !== undefined && startOffset <= endOffset) {
+              proposedEdits.push({
+                filePath: source.filePath,
+                fileLabel: source.label,
+                startOffset,
+                endOffset,
+                replacement: formattedSuggestion,
+                code: diagnostic.code,
+              });
+            }
+          }
+        }
         diagnostics.push(makeDiagnostic(
           source.label,
           query.keyPath,
           diagnostic,
           { ...hostRange.start, offset: 0 },
-          { ...hostRange.end, offset: 0 }
+          { ...hostRange.end, offset: 0 },
+          undefined,
+          formattedSuggestion
         ));
       }
     }
   }
-  return { diagnostics, queryCount };
+  return { diagnostics, queryCount, proposedEdits };
 }
 
-function formatDiagnostics(diagnostics: CliDiagnostic[], format: OutputFormat): string {
+async function applyProposedEdits(
+  sources: CliSource[],
+  proposedEdits: readonly ProposedFileEdit[],
+  dryRun: boolean
+): Promise<number> {
+  if (proposedEdits.length === 0) return 0;
+  const editsByFile = new Map<string, ProposedFileEdit[]>();
+  for (const edit of proposedEdits) {
+    let list = editsByFile.get(edit.filePath);
+    if (!list) {
+      list = [];
+      editsByFile.set(edit.filePath, list);
+    }
+    list.push(edit);
+  }
+
+  let appliedCount = 0;
+  for (const [filePath, edits] of editsByFile.entries()) {
+    const source = sources.find((s) => s.filePath === filePath && !s.keyPath);
+    if (!source) continue;
+    const sorted = [...edits].sort((a, b) => b.startOffset - a.startOffset);
+    let updatedText = source.text;
+    let lastStart = Infinity;
+    for (const edit of sorted) {
+      if (edit.endOffset > lastStart) continue; // skip overlapping edits
+      updatedText =
+        updatedText.slice(0, edit.startOffset) +
+        edit.replacement +
+        updatedText.slice(edit.endOffset);
+      lastStart = edit.startOffset;
+      appliedCount++;
+    }
+    if (!dryRun && updatedText !== source.text) {
+      await writeFile(filePath, updatedText, 'utf8');
+      source.text = updatedText;
+    }
+  }
+  return appliedCount;
+}
+
+interface BaselineEntry {
+  file: string;
+  keyPath?: string;
+  code: string;
+  message: string;
+  fingerprint: string;
+}
+
+interface BaselineDocument {
+  format: 'ppl-lint-baseline';
+  version: 1;
+  entries: BaselineEntry[];
+}
+
+function diagnosticFingerprint(diagnostic: Pick<CliDiagnostic, 'file' | 'keyPath' | 'code' | 'message'>): string {
+  const normalizedFile = diagnostic.file.replace(/\\/g, '/');
+  const payload = `${normalizedFile}|${diagnostic.keyPath ?? ''}|${diagnostic.code}|${diagnostic.message}`;
+  return createHash('sha256').update(payload).digest('hex').slice(0, 16);
+}
+
+async function writeBaselineFile(baselinePath: string, diagnostics: readonly CliDiagnostic[]): Promise<void> {
+  const seen = new Set<string>();
+  const entries: BaselineEntry[] = [];
+  for (const d of diagnostics) {
+    const fingerprint = diagnosticFingerprint(d);
+    if (seen.has(fingerprint)) continue;
+    seen.add(fingerprint);
+    entries.push({
+      file: d.file.replace(/\\/g, '/'),
+      ...(d.keyPath ? { keyPath: d.keyPath } : {}),
+      code: d.code,
+      message: d.message,
+      fingerprint,
+    });
+  }
+  entries.sort((a, b) =>
+    a.file.localeCompare(b.file) ||
+    (a.keyPath ?? '').localeCompare(b.keyPath ?? '') ||
+    a.code.localeCompare(b.code) ||
+    a.fingerprint.localeCompare(b.fingerprint)
+  );
+  const doc: BaselineDocument = {
+    format: 'ppl-lint-baseline',
+    version: 1,
+    entries,
+  };
+  const resolved = path.resolve(baselinePath);
+  await mkdir(path.dirname(resolved), { recursive: true });
+  await writeFile(resolved, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
+}
+
+async function filterWithBaseline(
+  baselinePath: string,
+  diagnostics: readonly CliDiagnostic[]
+): Promise<CliDiagnostic[]> {
+  let raw: string;
+  try {
+    raw = await readFile(path.resolve(baselinePath), 'utf8');
+  } catch (error) {
+    if (isNodeError(error) && error.code === 'ENOENT') {
+      throw new Error(`Baseline file '${baselinePath}' does not exist. Use --update-baseline to create it.`);
+    }
+    throw error;
+  }
+  const parsed = JSON.parse(raw) as unknown;
+  if (!isRecord(parsed) || parsed.format !== 'ppl-lint-baseline' || !Array.isArray(parsed.entries)) {
+    throw new Error(`Invalid baseline file '${baselinePath}'.`);
+  }
+  const fingerprints = new Set<string>();
+  for (const entry of parsed.entries) {
+    if (isRecord(entry) && typeof entry.fingerprint === 'string') {
+      fingerprints.add(entry.fingerprint);
+    }
+  }
+  return diagnostics.filter((d) => !fingerprints.has(diagnosticFingerprint(d)));
+}
+
+const SCHEMA_RULE_METADATA: Record<string, { name: string; description: string }> = {
+  PPL009: {
+    name: 'UnverifiedOpenSearchVersion',
+    description: 'Warns when the configured OpenSearch version is newer than the verified baseline.',
+  },
+  PPL010: {
+    name: 'UnsupportedOpenSearchVersion',
+    description: 'Flags OpenSearch versions older than the minimum supported 3.5 baseline.',
+  },
+  PPL011: {
+    name: 'UnresolvedSourceIndex',
+    description: 'Flags source or lookup indexes that do not match configured index templates or includedIndexes.',
+  },
+  PPL012: {
+    name: 'UndeclaredField',
+    description: 'Flags field references that are not declared in matching index templates.',
+  },
+  PPL013: {
+    name: 'ConflictingFieldTypes',
+    description: 'Flags fields that have conflicting PPL types across matching index templates.',
+  },
+  PPL014: {
+    name: 'TypeMismatch',
+    description: 'Flags incompatible operand types, invalid function argument types, or unsupported CAST conversions.',
+  },
+  PPL015: {
+    name: 'ImplicitNumericCoercion',
+    description: 'Warns when a string field is implicitly coerced to a number at runtime.',
+  },
+};
+
+function formatSarif(diagnostics: readonly CliDiagnostic[]): string {
+  const rulesById = new Map<string, { id: string; name: string; shortDescription: { text: string } }>();
+  for (const rule of defaultRuleRegistry.getAll()) {
+    rulesById.set(rule.id, {
+      id: rule.id,
+      name: rule.name,
+      shortDescription: { text: rule.description },
+    });
+  }
+  for (const [id, meta] of Object.entries(SCHEMA_RULE_METADATA)) {
+    rulesById.set(id, {
+      id,
+      name: meta.name,
+      shortDescription: { text: meta.description },
+    });
+  }
+
+  const results = diagnostics.map((d) => ({
+    ruleId: d.code,
+    level: d.severity === 'error' ? 'error' : d.severity === 'warning' ? 'warning' : 'note',
+    message: { text: d.message },
+    locations: [
+      {
+        physicalLocation: {
+          artifactLocation: { uri: d.file.replace(/\\/g, '/') },
+          region: {
+            startLine: d.line,
+            startColumn: d.column,
+            endLine: d.endLine,
+            endColumn: d.endColumn,
+          },
+        },
+        ...(d.keyPath ? { logicalLocations: [{ name: d.keyPath, kind: 'property' }] } : {}),
+      },
+    ],
+  }));
+
+  const sarif = {
+    $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
+    version: '2.1.0',
+    runs: [
+      {
+        tool: {
+          driver: {
+            name: 'ppl-lint',
+            informationUri: 'https://github.com/opensearch-project/ppl-lint-vscode',
+            rules: [...rulesById.values()],
+          },
+        },
+        results,
+      },
+    ],
+  };
+  return `${JSON.stringify(sarif, null, 2)}\n`;
+}
+
+function escapeGithubCommandData(text: string): string {
+  return text.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+}
+
+function formatGithub(diagnostics: readonly CliDiagnostic[]): string {
+  if (diagnostics.length === 0) return '';
+  return (
+    diagnostics
+      .map((d) => {
+        const command = d.severity === 'error' ? 'error' : d.severity === 'warning' ? 'warning' : 'notice';
+        const title = d.keyPath ? `${d.code} (${d.keyPath})` : d.code;
+        return `::${command} file=${d.file},line=${d.line},col=${d.column},endLine=${d.endLine},endColumn=${d.endColumn},title=${title}::${escapeGithubCommandData(d.message)}`;
+      })
+      .join('\n') + '\n'
+  );
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function formatJunit(diagnostics: readonly CliDiagnostic[], queryCount: number): string {
+  const byFile = new Map<string, CliDiagnostic[]>();
+  for (const d of diagnostics) {
+    let list = byFile.get(d.file);
+    if (!list) {
+      list = [];
+      byFile.set(d.file, list);
+    }
+    list.push(d);
+  }
+  const totalTests = Math.max(queryCount, byFile.size, 1);
+  const failureCount = diagnostics.length;
+  const testcases: string[] = [];
+
+  if (byFile.size === 0) {
+    testcases.push('    <testcase name="ppl-lint" classname="ppl-lint" />');
+  } else {
+    for (const [file, items] of byFile.entries()) {
+      const failures = items
+        .map(
+          (d) =>
+            `      <failure type="${escapeXml(d.code)}" message="${escapeXml(d.message)}">${escapeXml(`${d.file}${d.keyPath ? ` [${d.keyPath}]` : ''}:${d.line}:${d.column} (${d.severity})`)}</failure>`
+        )
+        .join('\n');
+      testcases.push(
+        `    <testcase name="${escapeXml(file)}" classname="ppl-lint">\n${failures}\n    </testcase>`
+      );
+    }
+  }
+
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    `<testsuites name="ppl-lint" tests="${totalTests}" failures="${failureCount}">`,
+    `  <testsuite name="ppl-lint" tests="${totalTests}" failures="${failureCount}">`,
+    ...testcases,
+    '  </testsuite>',
+    '</testsuites>',
+    '',
+  ].join('\n');
+}
+
+function formatDiagnostics(
+  diagnostics: CliDiagnostic[],
+  format: OutputFormat,
+  queryCount = 0
+): string {
   if (format === 'json') return `${JSON.stringify(diagnostics, null, 2)}\n`;
+  if (format === 'sarif') return formatSarif(diagnostics);
+  if (format === 'github') return formatGithub(diagnostics);
+  if (format === 'junit') return formatJunit(diagnostics, queryCount);
   return diagnostics.map((diagnostic) => {
     const context = [
       diagnostic.keyPath,
@@ -747,7 +1235,11 @@ export async function runCli(args: readonly string[], runtime: CliRuntime = {}):
     return 2;
   }
 
-  const hasExplicitInput = options.paths.length > 0 || options.corpusPaths.length > 0 || options.queries.length > 0;
+  const hasExplicitInput =
+    options.paths.length > 0 ||
+    options.corpusPaths.length > 0 ||
+    options.queries.length > 0 ||
+    options.changedOnly;
   const fetchOnly = options.saveOpenSearchCache !== undefined && !hasExplicitInput;
   const stdinImplicit = !fetchOnly && !hasExplicitInput && runtime.stdinIsTty === false;
   if (!hasExplicitInput && !stdinImplicit && !fetchOnly) {
@@ -768,10 +1260,26 @@ export async function runCli(args: readonly string[], runtime: CliRuntime = {}):
     }
 
     const config = projectConfig.pplLinter;
-    const sources = await readInputSources(options, runtime, stdinImplicit, config.standalone.fileExtensions);
+    const sources = await readInputSources(
+      options,
+      runtime,
+      stdinImplicit,
+      config.standalone.fileExtensions,
+      configDirectory
+    );
     if (sources.length === 0) {
-      if (options.outputFormat === 'json') stdout('[]\n');
-      else stdout('No supported input files were found.\n');
+      const emptyReport =
+        options.outputFormat === 'json'
+          ? '[]\n'
+          : options.outputFormat === 'sarif' || options.outputFormat === 'junit' || options.outputFormat === 'github'
+            ? formatDiagnostics([], options.outputFormat, 0)
+            : 'No supported input files were found.\n';
+      if (options.outputFile) {
+        const resolvedOut = path.resolve(options.outputFile);
+        await mkdir(path.dirname(resolvedOut), { recursive: true });
+        await writeFile(resolvedOut, emptyReport, 'utf8');
+      }
+      stdout(emptyReport);
       return 0;
     }
 
@@ -788,12 +1296,51 @@ export async function runCli(args: readonly string[], runtime: CliRuntime = {}):
       customCommands: options.customCommands,
       customFunctions: options.customFunctions,
     });
-    const result = lintSources(sources, linter, templates, schemaEnabled, config);
-    stdout(formatDiagnostics(result.diagnostics, options.outputFormat));
-    if (options.outputFormat === 'text') {
-      stdout(formatTextSummary(result.queryCount, result.diagnostics));
+    let result = lintSources(sources, linter, templates, schemaEnabled, config);
+
+    if ((options.fix || options.fixDryRun) && result.proposedEdits.length > 0) {
+      const fixedCount = await applyProposedEdits(sources, result.proposedEdits, options.fixDryRun);
+      if (options.fix && !options.fixDryRun && fixedCount > 0) {
+        result = lintSources(sources, linter, templates, schemaEnabled, config);
+      }
     }
-    return result.diagnostics.some((diagnostic) => diagnostic.severity === 'error') ? 1 : 0;
+
+    if (options.updateBaseline) {
+      const targetBaseline = options.baselinePath ?? path.resolve('.ppl-lint-baseline.json');
+      await writeBaselineFile(targetBaseline, result.diagnostics);
+      if (options.outputFormat === 'json') stdout('[]\n');
+      else stdout(`Updated baseline at ${path.resolve(targetBaseline)} (${result.diagnostics.length} diagnostic(s)).\n`);
+      return 0;
+    }
+
+    let visibleDiagnostics = result.diagnostics;
+    if (options.baselinePath) {
+      visibleDiagnostics = await filterWithBaseline(options.baselinePath, visibleDiagnostics);
+    }
+    if (options.quiet) {
+      visibleDiagnostics = visibleDiagnostics.filter((d) => d.severity === 'error');
+    }
+
+    const formatted = formatDiagnostics(visibleDiagnostics, options.outputFormat, result.queryCount);
+    if (options.outputFile) {
+      const resolvedOut = path.resolve(options.outputFile);
+      await mkdir(path.dirname(resolvedOut), { recursive: true });
+      await writeFile(resolvedOut, formatted, 'utf8');
+    }
+    stdout(formatted);
+    if (options.outputFormat === 'text') {
+      stdout(formatTextSummary(result.queryCount, visibleDiagnostics));
+    }
+
+    const errorCount = visibleDiagnostics.filter((d) => d.severity === 'error').length;
+    const warningCount = visibleDiagnostics.filter((d) => d.severity === 'warning').length;
+    const infoCount = visibleDiagnostics.filter((d) => d.severity === 'info').length;
+    const shouldFail =
+      errorCount > 0 ||
+      (options.failOn === 'warning' && warningCount > 0) ||
+      (options.failOn === 'info' && (warningCount > 0 || infoCount > 0)) ||
+      (options.maxWarnings !== undefined && warningCount > options.maxWarnings);
+    return shouldFail ? 1 : 0;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     stderr(`ppl-lint: ${message}\n`);

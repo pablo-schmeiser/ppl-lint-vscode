@@ -1,0 +1,7 @@
+- id: ppl-lint
+  name: OpenSearch PPL Linter
+  description: Validate standalone and embedded OpenSearch PPL queries in .ppl, .yaml, .yml, .toml, .json, and .ndjson files.
+  entry: ppl-lint
+  language: node
+  files: \.(ppl|pplquery|query|ya?ml|toml|json|ndjson)$
+  require_serial: true

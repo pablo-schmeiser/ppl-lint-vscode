@@ -11,14 +11,22 @@ export type PplLinterConfigOverrides = Partial<Omit<PplLinterConfig, 'standalone
   rules?: Partial<Record<string, DiagnosticSeverity>>;
 };
 
+export type CliOutputFormat = 'text' | 'json' | 'sarif' | 'github' | 'junit';
+export type CliFailOnSeverity = 'error' | 'warning' | 'info';
+
 export interface PplCliConfig {
   inputs: string[];
   queries: string[];
   corpusPaths: string[];
   templatePaths: string[];
   stdinFormat: 'ppl' | 'yaml' | 'toml' | 'json' | 'ndjson';
-  outputFormat: 'text' | 'json';
+  outputFormat: CliOutputFormat;
+  outputFile?: string;
   saveOpenSearchCache?: string;
+  baseline?: string;
+  maxWarnings?: number;
+  failOn?: CliFailOnSeverity;
+  quiet?: boolean;
 }
 
 export type PplCliConfigOverrides = Partial<PplCliConfig>;
@@ -118,11 +126,18 @@ export const PPL_LINTER_CONFIG_KEYS = [
 const PPL_LINTER_KEYS = new Set<string>(PPL_LINTER_CONFIG_KEYS);
 
 const CLI_ARRAY_KEYS = new Set(['inputs', 'queries', 'corpusPaths', 'templatePaths']);
+const CLI_OUTPUT_FORMATS = new Set<CliOutputFormat>(['text', 'json', 'sarif', 'github', 'junit']);
+const CLI_FAIL_ON_SEVERITIES = new Set<CliFailOnSeverity>(['error', 'warning', 'info']);
 const CLI_KEYS = new Set([
   ...CLI_ARRAY_KEYS,
   'stdinFormat',
   'outputFormat',
+  'outputFile',
   'saveOpenSearchCache',
+  'baseline',
+  'maxWarnings',
+  'failOn',
+  'quiet',
 ]);
 const STRING_KEYS = new Set(['openSearchUrl', 'openSearchUsername', 'openSearchVersion', 'indexTemplateGlob']);
 const STRING_ARRAY_KEYS = new Set([
@@ -244,13 +259,25 @@ function validateCliConfig(value: unknown): PplCliConfigOverrides {
     config.stdinFormat !== 'ndjson') {
     throw new Error('cli.stdinFormat must be ppl, yaml, toml, json, or ndjson.');
   }
-  if (config.outputFormat !== undefined && config.outputFormat !== 'text' && config.outputFormat !== 'json') {
-    throw new Error('cli.outputFormat must be text or json.');
+  if (config.outputFormat !== undefined && !CLI_OUTPUT_FORMATS.has(config.outputFormat as CliOutputFormat)) {
+    throw new Error('cli.outputFormat must be text or json (or sarif, github, junit).');
   }
-  for (const key of ['saveOpenSearchCache'] as const) {
+  for (const key of ['saveOpenSearchCache', 'outputFile', 'baseline'] as const) {
     if (config[key] !== undefined && typeof config[key] !== 'string') {
       throw new Error(`cli.${key} must be a string.`);
     }
+  }
+  if (
+    config.maxWarnings !== undefined &&
+    (typeof config.maxWarnings !== 'number' || !Number.isInteger(config.maxWarnings) || config.maxWarnings < 0)
+  ) {
+    throw new Error('cli.maxWarnings must be a non-negative integer.');
+  }
+  if (config.failOn !== undefined && !CLI_FAIL_ON_SEVERITIES.has(config.failOn as CliFailOnSeverity)) {
+    throw new Error('cli.failOn must be error, warning, or info.');
+  }
+  if (config.quiet !== undefined && typeof config.quiet !== 'boolean') {
+    throw new Error('cli.quiet must be a boolean.');
   }
   return config as PplCliConfigOverrides;
 }

@@ -10,6 +10,7 @@ import { DefaultRuleContext } from './rules/rule';
 import { applyCompatibilityExceptions, BASELINE_VERSION, compareVersions, parseOpenSearchVersion } from './compatibility';
 import { IndexTemplate } from './indexTemplates';
 import { checkSchemaTypes } from './schemaTypeChecker';
+import { filterSuppressedDiagnostics } from './suppression';
 
 export class PplLinter {
   private readonly registry: RuleRegistry;
@@ -68,7 +69,7 @@ export class PplLinter {
 
     applyCompatibilityExceptions(ast, context, version);
 
-    return context.diagnostics;
+    return filterSuppressedDiagnostics(queryText, context.diagnostics);
   }
 
   private checkPipeline(ast: PipelineNode, context: DefaultRuleContext): void {

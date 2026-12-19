@@ -246,10 +246,10 @@ export class Tokenizer {
         continue;
       }
 
-      // Single line comment: // ...
-      if (char === '/' && this.peek(1) === '/') {
-        this.advance(); // /
-        this.advance(); // /
+      // Single line comment: // ... or # ...
+      if ((char === '/' && this.peek(1) === '/') || char === '#') {
+        this.advance();
+        if (char === '/') this.advance();
         while (!this.isAtEnd() && this.peek() !== '\n') {
           this.advance();
         }

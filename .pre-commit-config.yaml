@@ -33,7 +33,6 @@ repos:
     rev: v1.7.12
     hooks:
       - id: actionlint
-        exclude: ^\.github/workflows/release\.yml$
 
   - repo: https://github.com/compilerla/conventional-pre-commit
     rev: v4.5.0

@@ -11,6 +11,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    # Job-level so the publish steps' `if:` conditions can see whether the secrets exist.
+    env:
+      VSCE_PAT: ${{ secrets.VSCE_PAT }}
+      OVSX_PAT: ${{ secrets.OVSX_PAT }}
 
     steps:
       - name: Checkout code
@@ -20,7 +24,7 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 12
-          runtime: node@${{ matrix.node-version }}
+          runtime: node@24
           cache: false
 
       - name: Install dependencies
@@ -33,7 +37,7 @@ jobs:
         run: pnpm run build
 
       - name: Package VSIX
-        run: pnpm exec vsce package --out ppl-lint-vscode.vsix
+        run: pnpm exec vsce package --no-dependencies --out ppl-lint-vscode.vsix
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
@@ -46,12 +50,8 @@ jobs:
 
       - name: Publish to VS Code Marketplace
         if: env.VSCE_PAT != ''
-        run: pnpm exec vsce publish -p ${{ secrets.VSCE_PAT }}
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: pnpm exec vsce publish --packagePath ppl-lint-vscode.vsix -p "$VSCE_PAT"
 
       - name: Publish to Open VSX Registry
         if: env.OVSX_PAT != ''
-        run: npx ovsx publish -p ${{ secrets.OVSX_PAT }}
-        env:
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: npx ovsx publish ppl-lint-vscode.vsix -p "$OVSX_PAT"

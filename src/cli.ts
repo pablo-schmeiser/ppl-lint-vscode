@@ -27,7 +27,7 @@ import {
 } from './projectConfig';
 import { CoreDiagnostic, Position, PplLinterConfig } from './types';
 
-type InputFormat = 'ppl' | 'yaml' | 'toml' | 'json';
+type InputFormat = 'ppl' | 'yaml' | 'toml' | 'json' | 'ndjson';
 type OutputFormat = 'text' | 'json';
 
 interface CliOptions {
@@ -110,6 +110,7 @@ const SOURCE_FORMATS = new Map<string, InputFormat>([
   ['.yml', 'yaml'],
   ['.toml', 'toml'],
   ['.json', 'json'],
+  ['.ndjson', 'ndjson'],
 ]);
 const TEMPLATE_EXTENSIONS = new Set(['.yaml', '.yml', '.json']);
 const IGNORED_DIRECTORIES = new Set(['.git', 'node_modules', 'dist', 'out', 'coverage']);
@@ -304,7 +305,13 @@ function parseArgs(
 }
 
 function isInputFormat(value: string): value is InputFormat {
-  return value === 'ppl' || value === 'yaml' || value === 'toml' || value === 'json';
+  return (
+    value === 'ppl' ||
+    value === 'yaml' ||
+    value === 'toml' ||
+    value === 'json' ||
+    value === 'ndjson'
+  );
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {

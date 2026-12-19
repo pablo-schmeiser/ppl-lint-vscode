@@ -84,6 +84,8 @@ export interface Token {
   span: Span;
   /** True if the token was not properly closed (e.g. unclosed string literal or backtick) */
   unclosed?: boolean;
+  /** True if the token contains a template placeholder such as {{var}} or ${VAR} */
+  isTemplatePlaceholder?: boolean;
 }
 
 // ==========================================
@@ -337,17 +339,27 @@ export interface SourceCoordinateMap {
    */
   translate(snippetSpan: Span): HostRange | undefined;
   toSnippet(position: HostPosition, snippetText: string): HostPosition | undefined;
+  /**
+   * Returns true if a snippet span can be safely replaced in the host document.
+   */
+  isEditSafe?(snippetSpan: Span): boolean;
+  /**
+   * Formats a snippet-level replacement string for insertion into the host document range.
+   */
+  formatReplacement?(snippetSpan: Span, replacement: string): string | undefined;
 }
+
+export type HostFormat = 'yaml' | 'toml' | 'json' | 'ndjson';
 
 export interface ExtractedQuery {
   rawText: string;               // Extracted PPL string ready for lexer
   keyPath: string;               // Dot-path in host file (e.g. "rule.condition.query")
-  hostFormat: 'yaml' | 'toml' | 'json';
+  hostFormat: HostFormat;
   sourceMap: SourceCoordinateMap;
 }
 
 export interface StructuredExtractor {
-  format: 'yaml' | 'toml' | 'json';
+  format: HostFormat;
   extract(documentText: string, keyPatterns: string[], heuristic: boolean): ExtractedQuery[];
 }
 
@@ -363,7 +375,7 @@ export interface StandaloneConfig {
 export interface EmbeddedRuleConfig {
   id: string;
   filePattern: string;
-  format: 'yaml' | 'toml' | 'json';
+  format: HostFormat;
   keyPatterns: string[];
   heuristicDetection: boolean;
 }

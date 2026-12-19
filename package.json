@@ -15,9 +15,12 @@
     "ppl-lint": "./dist/cli.js"
   },
   "files": [
+    "assets/icon.png",
     "dist",
     "syntaxes",
-    "language-configuration.json"
+    "language-configuration.json",
+    "LICENSE",
+    "CHANGELOG.md"
   ],
   "engines": {
     "vscode": "^1.85.0",
@@ -59,7 +62,7 @@
     "test:thorough": "pnpm audit --audit-level high && pnpm compile && pnpm lint && pnpm test && pnpm build",
     "lint": "eslint src",
     "compile": "tsc -p ./ --noEmit",
-    "package": "npx @vscode/vsce package --no-dependencies"
+    "package": "vsce package --no-dependencies"
   },
   "contributes": {
     "languages": [
@@ -419,7 +422,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "@types/vscode": "^1.150.0",
+    "@types/vscode": "~1.85.0",
     "@typescript-eslint/eslint-plugin": "^8.76.0",
     "@typescript-eslint/parser": "^8.76.0",
     "@vitest/coverage-v8": "^5.1.2",

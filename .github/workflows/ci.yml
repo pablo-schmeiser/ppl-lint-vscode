@@ -45,6 +45,10 @@ jobs:
       - name: Build extension bundle
         run: pnpm run build
 
+      - name: Package VSIX
+        if: matrix.os == 'ubuntu-latest' && matrix.node-version == '24.x'
+        run: pnpm run package
+
       - name: Publish Test & Build Summary
         if: always()
         shell: bash
@@ -81,8 +85,13 @@ jobs:
         id: pre_commit
         uses: pre-commit/action@v3.0.1
         continue-on-error: true
+        env:
+          # no-commit-to-branch guards local commits; CI legitimately runs on main.
+          SKIP: no-commit-to-branch
 
       - name: Commit fixes back to branch
+        # Only push fixes to same-repository pull request branches, never to main or forks.
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         uses: stefanzweifel/git-auto-commit-action@v7
         with:
           commit_message: "style: auto-fix linting and formatting issues [skip ci]"
@@ -91,3 +100,5 @@ jobs:
       - name: Verify pre-commit passed
         if: steps.pre_commit.outcome == 'failure'
         run: pre-commit run --all-files --show-diff-on-failure
+        env:
+          SKIP: no-commit-to-branch

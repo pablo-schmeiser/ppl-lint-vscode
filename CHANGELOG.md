@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Breaking:** Invalid OpenSearch versions and versions below 3.5 now produce `PPL010` and stop linting. Versions newer than 3.5 use the 3.5 validation baseline and produce a `PPL009` warning.
+- Update all dependencies, CI pnpm, and pre-commit hooks to their latest releases (`minimatch` 11, `yaml` 2.9.1, `smol-toml` 1.9.1). `pnpm audit` now reports no known vulnerabilities.
 
 ### Removed
 
